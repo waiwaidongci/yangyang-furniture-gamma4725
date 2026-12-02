@@ -13,7 +13,7 @@ from src.enums import Role
 from src.errors import configure_errors
 from src.middleware import limit_body, request_context
 from src.models import audit
-from src.routes import auth, datasets, reviews, runs
+from src.routes import auth, cup_ledger, datasets, reviews, runs
 from src.security import require
 
 
@@ -39,7 +39,7 @@ app = FastAPI(title=contract.TITLE, description=contract.WORKFLOW, version="1.0.
 configure_errors(app)
 app.middleware("http")(limit_body)
 app.middleware("http")(request_context)
-for router in (auth.router, datasets.router, runs.router, reviews.router):
+for router in (auth.router, datasets.router, runs.router, reviews.router, cup_ledger.router):
     app.include_router(router, prefix="/api")
 
 
@@ -60,6 +60,14 @@ def workflow():
         "observation": contract.Observation.model_json_schema(),
         "parameters": contract.Parameters.model_json_schema(),
         "handoff_rule": decision.RULE, "handoff_route": "/api/runs/{run_id}/release/upholstery-station-allocation",
+        "cup_reconciliation": {
+            "register_route": "/api/cup/reconciliations",
+            "reweigh_route": "/api/cup/reweighs",
+            "close_group_route": "/api/cup/groups/{group_id}/close",
+            "close_shift_route": "/api/cup/shifts/{shift_key}/close",
+            "group_route": "/api/cup/groups/{group_id}",
+            "chair_ledger_route": "/api/cup/chairs/{chair_id}/ledger",
+        },
     }
 
 

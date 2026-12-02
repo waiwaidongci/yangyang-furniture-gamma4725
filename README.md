@@ -55,6 +55,59 @@ Gamma 回归使用对数链接函数和面积的 `log1p` 变换，固定切分�
 
 配料包含现成的水基液体耗量与台账分配。排程优先较早进件，整杯配给。为了方便在容量限制内做小范围试配，`capacity` 的每单位代表 25 mL 刻度；容量 5 即 125 mL。返回剩余毫升、按布类汇总、试用和延期编号。
 
+### 共用量杯与补称改差
+
+获批 Gamma 产物中的 `expected_fluid_ml` 是逐椅估量。配料/值班台可登记“杯—椅”使用图：每个量杯有当期实耗总量，每条边表示某椅从该杯取用的非负毫升数；一把椅可连接多个杯，一个杯也可服务多把椅。领域模块 `backend/src/domain/cup_reconciliation.py` 将图拆成相连杯组，并求解：
+
+- 每个杯的边用量之和等于该杯实耗；
+- 补称过的椅，其所有杯边用量之和等于实测值；
+- 所有用量非负；
+- 其余椅的最终总量与获批 Gamma 估量的平方误差之和最小。
+
+求解使用 HiGHS 线性可行性检查与 SLSQP 凸二次规划；约束冲突时返回 `409 cup_group_infeasible`，该组保持/进入 `blocked`，结班被暂停。
+
+HTTP 流程（写操作需要 `analyst`，读操作任意已登录角色）：
+
+```bash
+# 1) 登记杯组。给 run_id 时，估量必须来自已审批发布的 Gamma 产物；
+#    也可以在无 run_id 的独立试算中直接提交 estimates。
+curl --fail http://127.0.0.1:18309/api/cup/reconciliations \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{
+    "station_id":"station-1", "shift_key":"F11-AM",
+    "run_id":"<approved-run-uuid>",
+    "cups":[{"cup_id":"CUP-01","volume_ml":125.0}],
+    "usages":[
+      {"cup_id":"CUP-01","chair_id":"cloth-001"},
+      {"cup_id":"CUP-01","chair_id":"cloth-002"}
+    ],
+    "measurements":[]
+  }'
+
+# 2) 按返回的 group_id 结班；重试使用同一个 Idempotency-Key。
+curl --fail -X POST \
+  http://127.0.0.1:18309/api/cup/groups/<group_id>/close \
+  -H "Authorization: Bearer $TOKEN" -H 'Idempotency-Key: close-F11-AM-01'
+
+# 3) 晚到补称。未结杯组直接用新量重算并在结班时生效；
+#    已结杯组保留 original_allocation 原数，只把逐椅改差记入 current_shift_key，
+#    调整行的 station_id 仍是原工位。相同 record_key 重试只回放首次结果。
+curl --fail -X POST http://127.0.0.1:18309/api/cup/reweighs \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{
+    "record_key":"reweigh-F11-0001",
+    "chair_id":"cloth-001",
+    "measured_ml":82.5,
+    "current_shift_key":"F11-PM"
+  }'
+
+# 4) 按椅号回读原摊、当前摊、累计改差和每条调整记录。
+curl --fail http://127.0.0.1:18309/api/cup/chairs/cloth-001/ledger \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+补称与结班在同一进程内由杯组账本锁串行化，并写入单调 `journal` 序号；谁先提交落账，另一操作就按 `open → close` 或 `closed → adjustment` 路径处理。`record_key`、关闭幂等键和调整行唯一键保证重试不重复记差。需要关闭整班时调用 `POST /api/cup/shifts/{shift_key}/close`；不可行的相连杯组会在 `blocked_groups` 中返回，其余可结组照常关闭。
+
 ## 观测与算法
 
 每行均需提供批次内唯一的 `id`。范围、参数默认值和错误由 `/api/workflow` 与 API 共同约束。
@@ -74,8 +127,9 @@ Gamma 回归使用对数链接函数和面积的 `log1p` 变换，固定切分�
 
 ## 源码
 
-- `backend/src/domain/` 定义观测、算法、复核门槛和样本。
+- `backend/src/domain/` 定义观测、算法、复核门槛、样本和共用量杯对账求解/账本。
 - `backend/src/routes/`、`schemas/`、`services/`、`models/` 分别处理 HTTP、数据结构、业务和查询。
+- `backend/tests/` 覆盖杯组 QP、连通分量、补称/结班顺序、幂等、并发和 HTTP 流程；在 `backend/` 执行 `python -m pytest`。
 - `backend/src/worker.py` 执行后台任务。PostgreSQL 保存队列和领取租约，Redis 加速唤醒并执行请求配额。
 - `backend/migrations/` 保存数据库约束。角色、作业状态及审核枚举同时见 `backend/src/enums.py`。
 
